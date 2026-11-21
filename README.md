@@ -6,6 +6,18 @@ Standard language model training treats every token and every layer equally. Thi
 
 **Read the full paper: [paper/precision-weighted-training.md](paper/precision-weighted-training.md)**
 
+## Status (November 2026)
+
+What has been learned since the April 2026 release. Full detail, references and the plan for a v1.1 of the paper are in [paper/CHANGES.md](paper/CHANGES.md).
+
+- **The April results should be read more narrowly than the text implies.** Both Phase 3 runs trained under a Muon configuration later found to make hidden-matrix updates roughly 250 times smaller than intended, so both arms were far more under-trained than their token count suggests. The comparison was still controlled (same data, order, seed and architecture), and the preference result stands as a measurement of that regime. Separately, the layer gain as applied in Phase 3 (a gradient scale before the optimizer) is largely absorbed by Muon's orthogonalisation, so Phase 3's effect should be attributed to the token gain. The Section 6.4 layer-0 comparison is held as unresolved: from the committed code, the scaler matched no parameter under `torch.compile`, which both of those runs used.
+- **First evidence on a correctly scaled optimizer.** The author's current production run (a 1.6B dense Qwen3-layout model, Muon with Moonlight scaling, 262K-token batches) runs both mechanisms. Through the first 2B tokens the token gain stays bounded: gains between about 0.6 and 3.0, standard deviation 0.37 to 0.39, neither clamp touched after step 60. No quality claim is made from this run; it has no baseline arm.
+- **On this optimizer the layer gain is a learning-rate profile, not a redistribution.** Applied as per-layer learning-rate multipliers (the post-optimizer variant the paper listed as untested), layer 0 pins at the ceiling and the other 27 layers settle at 0.55 to 0.66: a global 0.6× rate on the body plus a boost on layer 0. Forward divergence mostly tracks residual-stream norm growth with depth rather than where learning is needed. The token gain alone is now the recommended starting point.
+- **Theory, corrected.** The spread of the gains equals 1/std(per-token loss), so the mechanism is self-limiting. Under Muon or Adam it changes the direction of the step, never its size. Its blind spot is that it cannot separate hard-but-learnable tokens from irreducible ones; a per-vocabulary-item loss baseline is the proposed fix.
+- **Related work added:** Rho-1 (NeurIPS 2024), MiLe loss (NAACL Findings 2024), RHO-LOSS (ICML 2022), loss truncation (ACL 2020) and importance sampling (ICML 2018), positioned in CHANGES.md.
+- **Code:** `exclude_layers` now defaults to `[]` as the paper states; a `renormalize` option (default on) re-centres gains after the clamp, and turning it off reproduces the April runs; the layer scaler strips `torch.compile`'s `_orig_mod.` prefix and reports `layer_gain/params_scaled`.
+- **Next:** a paired, seeded ablation (no gain / token gain / layer gain / both) with per-domain and rare-token loss as the metrics. The paper's v1.1 will be written after that result, not before.
+
 ## What This Does
 
 ### 1. Per-token precision-weighted gain (`src/gain_functions.py`)
@@ -45,6 +57,8 @@ Across 1,181 judgments from a 42-judge blind panel (29 humans, including the aut
 
 **Full methodology, per-category breakdowns, and discussion in the [paper](paper/precision-weighted-training.md).**
 
+> **Read with the status note above.** Both Phase 3 runs trained under a Muon scaling bug that left hidden-matrix updates far smaller than intended, and the layer gain as applied there is largely absorbed by the optimizer. The comparison is still controlled; its interpretation is narrower than the April text implies. Details in [paper/CHANGES.md](paper/CHANGES.md).
+
 ## Repository Structure
 
 ```
@@ -58,6 +72,7 @@ configs/
 paper/
   precision-weighted-training.md   # Full paper source (markdown)
   precision-weighted-training.pdf  # Rendered PDF
+  CHANGES.md                       # November 2026: corrections, new evidence, related work, v1.1 plan
   build_pdf.py                     # Pandoc-based renderer used to build the PDF
   data/                            # JSON metrics extracted from W&B (per-judge, per-step, per-layer)
     phase1_final_metrics.json      # Phase 1: 50M / 5K-step gain-function variant comparison
@@ -176,9 +191,9 @@ optimizer.step()
 
 **Important:** The scaler looks up parameters by name prefix `blocks.{i}.` to match them to layer indices. If your model uses a different attribute name (e.g. `model.layers`, `model.transformer.h`), you'll need to update the prefix in `scale_gradients()`. Search for `scale_map[f"blocks.{i}."]` in `layer_gain.py`.
 
-### Using both together (recommended)
+### Using both together
 
-The two mechanisms are independent and compose naturally. Token gain happens before backward; layer gain happens after. Here is a complete training step:
+The two mechanisms are independent and compose naturally. Token gain happens before backward; layer gain happens after. As of November 2026 the recommended starting point is the token gain alone; the status note above explains why the layer gain is being re-evaluated. Here is a complete training step with both:
 
 ```python
 import torch
@@ -240,7 +255,8 @@ optimizer.step()
     "gain_config": {
       "scale": 1.0,
       "clamp_min": 0.1,
-      "clamp_max": 5.0
+      "clamp_max": 5.0,
+      "renormalize": true
     },
     "layer_gain": {
       "enabled": true,
@@ -253,10 +269,15 @@ optimizer.step()
 }
 ```
 
+Notes on defaults (November 2026):
+
+- `renormalize` (default `true`) re-centres the clamped gains on mean 1.0 every batch. The clamps bind hard at initialisation, when every token's loss is nearly identical, and without this the mean gain was measured near 2 on a fresh model. Set it to `false` to reproduce the paper's April 2026 experiments exactly.
+- `exclude_layers` defaults to `[]`, matching the paper. Earlier releases of the code defaulted to `[0]`. Layer 0 dominates the divergence mean, so including or excluding it changes every other layer's scale; see [paper/CHANGES.md](paper/CHANGES.md) Section 2 for what each choice does in practice.
+
 **Available gain functions:**
 | Name | Description | Mean-normalized? | Recommended? |
 |---|---|---|---|
-| `"precision"` | PC-inspired: `1 + (1/var) * (loss - mean)` | Yes (by construction) | **Yes** |
+| `"precision"` | PC-inspired: `1 + (1/var) * (loss - mean)` | Yes (pre-clamp by construction; re-centred after the clamp with `renormalize`) | **Yes** |
 | `"linear"` | `loss / mean(loss)`, clamped | Yes (by construction) | Viable alternative |
 | `"focal"` | `(1 - p_correct)^gamma` (Lin et al. 2017) | No | No (causes degeneration) |
 | `"sigmoid"` | S-curve centered on batch mean | No (drifts) | No (unstable) |
@@ -277,7 +298,7 @@ If you're integrating into an existing codebase, here is the complete list of ch
 5. Initialize `model._layer_divergences = []` at the start of each forward pass
 6. After each transformer block, record `(x_out - x_in).norm() / (x_in.norm() + 1e-8)` under `torch.no_grad()`
 7. Call `layer_scaler.scale_gradients(model)` after `loss.backward()` and after AMP unscale (if using mixed precision), but before gradient clipping and `optimizer.step()`
-8. Update the layer-name prefix in `layer_gain.py` if your blocks are not named `blocks.{i}.` (search for `scale_map[f"blocks.{i}."]`)
+8. Update the layer-name prefix in `layer_gain.py` if your blocks are not named `blocks.{i}.` (search for `scale_map[f"blocks.{i}."]`). A `torch.compile` wrapper's `_orig_mod.` prefix is handled for you. After the first step, check that `layer_scaler.stats()["layer_gain/params_scaled"]` is greater than 0; if it is 0 the prefixes do not match and nothing is being scaled, while the divergence statistics still log as if it were
 
 Steps 1–4 are a ~5-line change in your loss function. Steps 5–8 require touching your model's forward method and training loop.
 
