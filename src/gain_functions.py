@@ -218,8 +218,13 @@ class PrecisionWeightedGain(GainFunction):
 
     - High-variance batch (noisy, unreliable) → low precision → conservative gain
     - Low-variance batch (consistent signal) → high precision → stronger redistribution
-    - Naturally mean-normalized (centered error sums to 0, so gain centers at 1.0)
-    - Naturally bounded by batch statistics — no arbitrary clamp range needed
+    - Mean-normalized before the clamp (centered error sums to 0, so the
+      pre-clamp gain averages exactly 1.0)
+    - Bounded by batch statistics once the loss distribution has spread out:
+      the spread of the gains is 1/std(loss), so a wider loss distribution
+      gives a *narrower* gain distribution. The clamps only bind while the
+      losses are nearly identical (initialisation), which is why
+      ``renormalize`` exists
 
     In neuroscience, precision weighting is mediated by dopamine and linked to
     attention and salience — the brain amplifies reliable prediction errors
@@ -231,6 +236,14 @@ class PrecisionWeightedGain(GainFunction):
         epsilon (float): Prevents division by zero in variance.  Default 1e-6.
         clamp_min (float): Safety floor for gain.  Default 0.1.
         clamp_max (float): Safety ceiling for gain.  Default 5.0.
+        renormalize (bool): Re-centre the clamped gains on mean 1.0 so the
+            mean-normalisation property holds at every stage of training,
+            not only before the clamp.  Default True.  The paper's Phase 1-3
+            experiments (April 2026) ran without this; set False to
+            reproduce them exactly.  Note that the clamp bounds the gains
+            *before* re-centring: when the clamp has pulled the mean below
+            1.0, re-centring divides by that mean, so individual gains can
+            end up above ``clamp_max`` by the same factor.
     """
 
     def __init__(self, config: dict):
@@ -239,6 +252,7 @@ class PrecisionWeightedGain(GainFunction):
         self.epsilon = config.get("epsilon", 1e-6)
         self.clamp_min = config.get("clamp_min", 0.1)
         self.clamp_max = config.get("clamp_max", 5.0)
+        self.renormalize = config.get("renormalize", True)
 
     def __call__(self, per_token_loss, logits, targets):
         with torch.no_grad():
@@ -263,6 +277,16 @@ class PrecisionWeightedGain(GainFunction):
                     ),
                     torch.ones_like(per_token_loss),
                 )
+                # The clamp breaks mean-normalisation whenever it engages. On
+                # a freshly initialised model every token's loss is nearly
+                # identical, the variance is tiny, most gains hit a bound and
+                # a mean gain of ~2 was measured. Re-centre the valid tokens
+                # on 1.0 so the property Phase 1 found critical holds at
+                # every stage of training.
+                if self.renormalize:
+                    gain = torch.where(
+                        mask, gain / gain[mask].mean().clamp(min=1e-6), gain
+                    )
             else:
                 gain = torch.ones_like(per_token_loss)
             self._record_stats(gain, per_token_loss)
